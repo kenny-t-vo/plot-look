@@ -40,7 +40,7 @@ from pathlib import Path
 GAIN_UM = 33.0
 DEVICE_DPI = 600
 TILE = 2400                       # px a side; 3000 px tiles of a dense 42 x 56 in sheet took pdftoppm to 530 MB
-WORKERS = 3
+WORKERS = 6                       # pdftoppm processes at once: a dense 42 x 56 in sheet, 148 s on 3 and 75 s on 6, the same PNG
 NUDGE = (0, 0.05, 0.1, 0.2, -0.05, -0.2, 0.5)   # dpi added in turn when pdftoppm leaves out a tiling pattern; across a
                                                 # 2400 px tile at 600 dpi that drifts 0.2 px at 0.05, 2 px at 0.5
 STRIP = 1024                      # output rows encoded at a time
@@ -266,8 +266,7 @@ def linear(e):
 
 
 def colour_layer(pdf, page, region_in, size, tmp):
-    """the page's colours over region_in (x0, y0, w, h in inches) at size (w, h px): linear RGB, anti-aliased"""
-    import numpy as np
+    """the page's colours over region_in (x0, y0, w, h in inches) at size (w, h px): 8-bit RGB, anti-aliased"""
     from PIL import Image
     x0, y0, w_in, h_in = region_in
     ow, oh = size
@@ -286,7 +285,19 @@ def colour_layer(pdf, page, region_in, size, tmp):
     path.unlink()
     if im.size != (ow, oh):
         im = im.resize((ow, oh), Image.LANCZOS)
-    return linear(np.asarray(im.convert('RGB'), np.float32) / 255.0)
+    return im
+
+
+def tint_strips(img, colours):
+    """tint in output strips; the colour resize spans the whole page"""
+    import numpy as np
+    w, h = colours.size
+    out = np.empty((h, w, 3), np.uint8)
+    for y in range(0, h, STRIP):
+        end = min(y + STRIP, h)
+        rgb = np.asarray(colours.crop((0, y, w, end)).convert('RGB'), np.float32)
+        out[y:end] = tinted(img[y:end], linear(rgb / 255.0))
+    return out
 
 
 def tinted(img, rgb):
@@ -328,6 +339,137 @@ def margin(gain_px):
     return max(2, math.ceil(gain_px - 1e-9) + 1)
 
 
+def tile_streams(data, boxes):
+    """translated paths in line-oriented PDF content. keep fills whole and split strokes only at moves."""
+    import numpy as np
+    prefix = b'q 1 0 0 1 '
+    first, *paths = data.split(prefix)
+    if not paths:
+        return
+    if len(first) * len(boxes) > 64 * 1024 * 1024:
+        return
+    result = [bytearray(first) for _ in boxes]
+    # a stroke reaches past its path by half the widest line at the largest mitre limit (the defaults 1 and 10), and a
+    # point more for a line drawn a pixel wide
+    widths = [float(v) for v in re.findall(rb'(?:^|\s)([.0-9]+) w(?=\s)', data)]
+    mitres = [float(v) for v in re.findall(rb'(?:^|\s)([.0-9]+) M(?=\s)', data)]
+    reach = max(widths + [1.0]) * max(mitres + [10.0]) / 2 + 1
+    boxes = [(l - reach, b - reach, r + reach, t + reach) for l, b, r, t in boxes]
+    left, bottom, right, top = np.array(boxes).T
+    other = [first]
+    for number, path in enumerate(paths):
+        if number % 64 == 0 and sum(map(len, result)) > 512 * 1024 * 1024:   # tile pages held in memory until written
+            return
+        paint, end, rest = path.partition(b'\nQ\n')
+        shift, cm, body = paint.partition(b' cm\n')
+        shape, _, op = body.rpartition(b'\n')
+        if not (cm and end and op in (b'S', b'f', b'f*') and re.fullmatch(rb'[0-9. -]+', shift)
+                and re.fullmatch(rb'[0-9. mlchre\n-]+', shape)):
+            return
+        if not re.match(rb'^[-.0-9]+ [-.0-9]+ (?:m|[-.0-9]+ [-.0-9]+ re)(?:\n|$)', shape):
+            return
+        dx, dy = map(float, shift.split())
+        head, tail = prefix + shift + cm, b'\n' + op + end
+        if op == b'S' and len(shape) > 8192 and b're' not in shape:
+            # each move starts a subpath; a cubic lies in its four points' convex hull
+            parts = re.split(rb'(?m)(?=^[-.0-9]+ [-.0-9]+ m$)', shape + b'\n')
+            if parts.pop(0):
+                return
+            counts = np.fromiter((s.count(b'\n') + 2 * s.count(b' c\n') for s in parts), int)
+            xy = np.fromstring(shape.translate(None, b'mlch'), sep=' ').reshape(-1, 2)
+            if counts.sum() != len(xy) or b'h' in shape:
+                return
+            starts = counts.cumsum() - counts
+            x, y = np.minimum.reduceat(xy, starts).T
+            u, v = np.maximum.reduceat(xy, starts).T
+            for out, (l, b, r, t) in zip(result, boxes):
+                take = np.flatnonzero((x <= r - dx) & (u >= l - dx) & (y <= t - dy) & (v >= b - dy))
+                if len(take):
+                    out.extend(head)
+                    out.extend(b''.join(parts[j] for j in take))
+                    out.extend(tail)
+        else:
+            if b're' in shape:                  # x y w h re: its corners; the other lines are points
+                rects = re.findall(rb'(?m)^([-.0-9]+) ([-.0-9]+) ([-.0-9]+) ([-.0-9]+) re$', shape)
+                if len(rects) != shape.count(b're'):
+                    return
+                r4 = np.array(rects, float)
+                others = re.sub(rb'(?m)^.* re$', b'', shape)
+                xy = np.concatenate([r4[:, :2], r4[:, :2] + r4[:, 2:],
+                                     np.fromstring(others.translate(None, b'mlch'), sep=' ').reshape(-1, 2)])
+            else:
+                xy = np.fromstring(shape.translate(None, b'mlch'), sep=' ').reshape(-1, 2)
+            x, y = xy.min(0)
+            u, v = xy.max(0)
+            for j in np.flatnonzero((left <= u + dx) & (right >= x + dx) & (bottom <= v + dy) & (top >= y + dy)):
+                result[j].extend(prefix + paint + end)
+        if rest:
+            if len(rest) * len(boxes) > 64 * 1024 * 1024:
+                return
+            other.append(rest)
+            for out in result:
+                out.extend(rest)
+    # only whole text strings on one line; all transforms are the translations above
+    outside = b'\n'.join(other)
+    if re.search(rb'[%<>\\]|\([^)]*\n', outside):
+        return
+    outside = re.sub(rb'\([^()\n]*\)', b' ', outside)
+    # a form or image drawn here is kept on every tile; one placed by its own matrix is not
+    if re.search(rb'[()]|(?<![A-Za-z])(?:cm|BI)(?![A-Za-z])', outside):
+        return
+    for op in (b'w', b'M'):                 # each read above for the reach
+        if len(re.findall(rb'(?:^|\s)[.0-9]+ ' + op + rb'\b', outside)) != len(re.findall(rb'\b' + op + rb'\b', outside)):
+            return
+    return result
+
+
+def indexed_tiles(pdf, page, dpi, region, cores, ov, tmp):
+    """one extra page per core, with the same resources, origin and tiling patterns as the source"""
+    if not 16 <= len(cores) <= 256 or dpi < 72 or not 8_000_000 <= Path(pdf).stat().st_size <= 128_000_000:
+        return {}
+    try:
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+        writer = PdfWriter(str(pdf), incremental=True)
+        src = writer.pages[page - 1]
+        if (src.rotation or list(src.mediabox[:2]) != [0, 0] or '/UserUnit' in src or '/Annots' in src
+                or any('/LW' in v.get_object() or '/ML' in v.get_object()
+                       for v in src['/Resources'].get('/ExtGState', DictionaryObject()).get_object().values())):
+            return {}
+        x0, y0, w, h = region
+        height = float(src.mediabox.height)
+        s = 72 / dpi
+        pad = 1 + ov * s                    # the tile overlap and rounding; tile_streams adds the strokes' reach
+        boxes = [((x0 + x) * s - pad, height - (y0 + y + b) * s - pad, (x0 + x + a) * s + pad, height - (y0 + y) * s + pad)
+                 for x, y, a, b in cores]
+        import zlib
+        obj = src['/Contents']
+        if obj.get('/Filter') != '/FlateDecode' or '/DecodeParms' in obj:
+            return {}
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(obj._data, 128 * 1024 * 1024)
+        if not decoder.eof or decoder.unused_data:
+            return {}
+        streams = tile_streams(data, boxes)
+        if not streams:
+            return {}
+        path = Path(tmp) / 'slices.pdf'
+        pages = {}
+        for core, content in zip(cores, streams):
+            p = writer.add_blank_page(width=src.mediabox.width, height=src.mediabox.height)
+            p[NameObject('/Resources')] = src.raw_get('/Resources')
+            if '/Group' in src:                 # the page's transparency group, so the tile composites as the page does
+                p[NameObject('/Group')] = src.raw_get('/Group')
+            stream = DecodedStreamObject()
+            stream.set_data(bytes(content))
+            p.replace_contents(stream)
+            pages[core] = path, len(writer.pages)
+        writer.write(str(path))
+        return pages
+    except Exception:
+        return {}
+
+
 def device_reduce(pdf, page, dpi, region, k, gain_px, tile=TILE, workers=WORKERS, log=None, progress=None, stop=None):
     """the page's region (x0, y0, w, h in device px) rendered as it prints, spread, and averaged in k x k blocks;
     progress(done, total) after each tile, from the worker threads; Stopped raised before a tile once stop is set"""
@@ -345,10 +487,11 @@ def device_reduce(pdf, page, dpi, region, k, gain_px, tile=TILE, workers=WORKERS
         cx, cy, cw, ch = core
         rx0, ry0 = max(0, cx - ov), max(0, cy - ov)
         rx1, ry1 = min(W, cx + cw + ov), min(H, cy + ch + ov)
+        source, number = slices.get(core, (pdf, page))
         for d in NUDGE:
             r = dpi + d
             try:
-                c = render_tile(pdf, page, r, round((x0 + rx0) * r / dpi), round((y0 + ry0) * r / dpi),
+                c = render_tile(source if not d else pdf, number if not d else page, r, round((x0 + rx0) * r / dpi), round((y0 + ry0) * r / dpi),
                                 rx1 - rx0, ry1 - ry0, tmp)
                 break
             except TileTooBig:
@@ -379,6 +522,7 @@ def device_reduce(pdf, page, dpi, region, k, gain_px, tile=TILE, workers=WORKERS
                 progress(done[0], len(cores))
 
     with tempfile.TemporaryDirectory(prefix='plotlook-') as tmp:
+        slices = indexed_tiles(pdf, page, dpi, region, cores, ov, tmp)
         with ThreadPoolExecutor(max(1, workers)) as ex:
             for f in [ex.submit(one, core, tmp) for core in cores]:
                 f.result()
@@ -428,6 +572,10 @@ def parse_pages(spec, n):
     got = []
     for part in spec.split(','):
         a, _, b = part.partition('-')
+        if not re.fullmatch(r'[0-9]+(-[0-9]+)?', part) or int(a) > int(b or a):
+            raise SystemExit(f'plotlook: invalid page range {part}')
+        if int(b or a) > n:
+            raise SystemExit(f'plotlook: no page {b or a}; the document has {n}')
         got += range(int(a), int(b or a) + 1)
     bad = [p for p in got if not 1 <= p <= n]
     if bad:
@@ -472,6 +620,8 @@ def plotlook(src, opts, log=stderr_log, write=write_file, device_dpi=None, progr
                 raise SystemExit(f'plotlook: --crop {opts.crop} is not inside page {p}, {wpt / 72:g} x {hpt / 72:g} in')
             rx0, ry0 = round(x0 * dev_dpi), round(y0 * dev_dpi)
             region = (rx0, ry0, min(Wd, round(x1 * dev_dpi)) - rx0, min(Hd, round(y1 * dev_dpi)) - ry0)
+            if min(region[2:]) < 1:
+                raise SystemExit('plotlook: crop is smaller than one device pixel')
             w_in, h_in = x1 - x0, y1 - y0
         else:
             region, w_in, h_in = (0, 0, Wd, Hd), wpt / 72, hpt / 72
@@ -493,7 +643,7 @@ def plotlook(src, opts, log=stderr_log, write=write_file, device_dpi=None, progr
             del cov
             if getattr(opts, 'colour', False):
                 reg_in = (region[0] / dev_dpi, region[1] / dev_dpi, w_in, h_in)
-                img = tinted(img, colour_layer(src, p, reg_in, (ow, oh), tmp))
+                img = tint_strips(img, colour_layer(src, p, reg_in, (ow, oh), tmp))
             png = dest / out_name(src.stem, p, len(sizes), opts)
             im = Image.fromarray(img)
             buf = io.BytesIO()

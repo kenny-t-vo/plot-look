@@ -77,3 +77,13 @@ def test_patterns(tmp_path):
         (float(whole.mean()), float(small.mean()))
     mix = mix_pdf(tmp_path / 'mix.pdf')
     assert render.vector_patterns(mix, tmp_path, 2400, 600) == mix
+
+
+def test_tint_strips():
+    """strip edges and a short last strip match a full colour pass, on white and bond"""
+    from PIL import Image
+    rng = np.random.default_rng(67)
+    colour = rng.integers(0, 256, (render.STRIP + 5, 43, 3), dtype=np.uint8)
+    rgb = render.linear(colour.astype(np.float32) / 255.0)
+    for image in (colour[:, :, 0], colour):
+        assert np.array_equal(render.tint_strips(image, Image.fromarray(colour)), render.tinted(image, rgb))
